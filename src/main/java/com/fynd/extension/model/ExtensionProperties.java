@@ -28,6 +28,12 @@ public class ExtensionProperties {
 
     private WebhookProperties webhook;
 
+    /**
+     * ext.token_encryption_key: standard base64 of a 32 byte key (openssl rand -base64 32).
+     * Not set (null): tokens are stored in plain text. Set but empty or invalid: startup fails.
+     */
+    private String tokenEncryptionKey;
+
     // Default cluster value
     private static final String DEFAULT_CLUSTER = "https://api.fynd.com";
 

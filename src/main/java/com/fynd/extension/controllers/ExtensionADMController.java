@@ -92,7 +92,7 @@ public class ExtensionADMController {
             String authCallback = uriBuilderFactory.builder().pathSegment("adm/auth").build().toString();
             System.out.println("authCallback " + authCallback);
             String redirectUrl = partnerConfig.getPartnerOauthClient()
-                    .getAuthorizationURL(session.getScope(), authCallback,
+                    .getAuthorizationURL(ext.getExtensionProperties().getScopes(), authCallback,
                             session.getState(),
                             true); // Always generate online mode token for extension launch
             sessionStorage.saveSession(session);
@@ -153,7 +153,9 @@ public class ExtensionADMController {
                         session = new Session(sid, true);
                     }
                     AccessTokenDto offlineTokenRes = partnerConfig.getPartnerOauthClient()
-                                                                   .getOfflineAccessToken(null, code);
+                                                                   .getOfflineAccessToken(
+                                                                           String.join(",", ext.getExtensionProperties().getScopes()),
+                                                                           code);
                     session.setOrganizationId(organizationId);
                     session.setState(fdkSession.getState());
                     session.setExtensionId(ext.getExtensionProperties()

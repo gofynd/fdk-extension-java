@@ -137,6 +137,78 @@ public class RedisService {
 }
 ```
 
+#### How to encrypt stored tokens?
+
+Every time someone opens your extension, the library saves a **session** in your storage. The session holds an `access_token` and, in `offline` mode, a long-lived `refresh_token`. By default these are saved as **plain text**, so anyone who can read your database (or a backup of it) can use them to call Fynd APIs.
+
+Set `ext.token_encryption_key` and the library encrypts them (AES-256-GCM) before they reach your storage.
+
+##### Turn it on
+
+1. Generate a key once and keep it in your secret manager. Never put it in code or in git.
+
+   ```bash
+   openssl rand -base64 32
+   ```
+
+2. Pass it in `application.yml`:
+
+   ```yaml
+   ext :
+     api_key : <API_KEY>
+     api_secret : <API_SECRET>
+     base_url : 'https://test.extension.com'
+     access_mode : 'offline'
+     token_encryption_key : ${TOKEN_ENCRYPTION_KEY}
+   ```
+
+3. Deploy with the **same key on every instance**. They share the same sessions, so a different key means they cannot read each other's data.
+
+If you leave the property out, nothing changes: tokens stay in plain text and a `WARN` is logged at startup. If you set it but the value is empty or not a valid key, the application **refuses to start** instead of silently storing plain text. This also covers a missing environment variable: with `${TOKEN_ENCRYPTION_KEY}` and the variable not defined, Spring passes the text `${TOKEN_ENCRYPTION_KEY}` as the value, and `${TOKEN_ENCRYPTION_KEY:}` (an empty default) gives an empty value. The library rejects both at startup.
+
+The key must be exactly what `openssl rand -base64 32` prints: standard base64, 44 characters, ending in a single `=`. Spaces or a newline at the very start or end are ignored. Anything else stops the application at startup with a clear message, so a damaged key never goes unnoticed: quotes around the key, a stray character or space inside it, a missing or extra `=`, the URL-safe form (`-` and `_`), or a hex key.
+
+##### What is encrypted
+
+Only `access_token` and `refresh_token`. The rest of the session (`company_id`, `organization_id`, `access_mode`, `expires`, ...) stays readable, so you can still look rows up. Online and offline sessions are covered, for both platform and partner extensions.
+
+An encrypted value looks like `enc:v1:default:<iv>:<tag>:<data>`. It is tied to the session it belongs to, so a token copied into another row cannot be decrypted. The format is the same as in `fdk-extension-javascript`.
+
+##### Works with every storage
+
+The encryption happens inside the library, before your storage receives the data. Your storage just saves and returns a different string, so there is nothing to change in it.
+
+| Storage | Where the sessions live | Covered |
+|---|---|---|
+| `RedisStorage` (standalone, cluster, sentinel) | Redis keys with your prefix | yes |
+| `MultiLevelStorage` | Redis (cache) **and** a MongoDB collection (default `fdk_ext_acc_tokens`, or your `collectionName`) | yes, both layers |
+| `SQLiteStorage` | table `storage` | yes |
+| `MemoryStorage` | in the process | yes |
+| Your own class extending `BaseStorage` | wherever you save them | yes |
+
+An encrypted token is longer than a plain one (about a third longer, plus around 60 characters). That fits in Redis and MongoDB, but a fixed-size column such as `VARCHAR(255)` in a custom storage can be too small.
+
+##### Rows you already have (migration)
+
+The library **does not convert existing data on its own**.
+
+- Old plain-text rows stay readable after you turn the option on. Each one is encrypted the next time it is saved: when the user opens the extension, or when an offline token is renewed because your background code used it.
+- **Online** sessions expire by themselves after a few hours, and the new ones are written encrypted.
+- **Offline** sessions are saved without an expiry. Those of companies that nobody touches stay in plain text until you deal with them: re-save them with your own script, or delete them (the company then opens the extension once to get a new session).
+- With `MultiLevelStorage`, clean **both** places. Reads look in Redis first, so a plain row left in Redis keeps being served even after Mongo is fixed. Flushing the Redis keys of your prefix is safe, because the cache refills from Mongo.
+- In Redis and in Mongo a session is stored as a JSON **string** (the `value` field of the Mongo document is a string, not an object). A migration script has to parse and rewrite that string.
+- Old plain copies can still exist in backups, Redis snapshots and replicas. If you must treat the old tokens as leaked, revoke them as well. Encrypting does not make an already exposed token safe.
+
+##### Before you turn it on
+
+- **Do not lose the key.** If it is lost (or an instance runs with a different key), the stored tokens cannot be read and the library throws `FdkTokenCryptoError: Failed to decrypt stored token`. It never falls back to the unreadable value, and it does not overwrite the row either.
+  - Online sessions: the user just logs in again and gets a new session.
+  - Offline sessions matter most. Background work (`ExtensionService.getPlatformClient`) returns no client, and opening the extension again also fails for that company while the unreadable row exists. Uninstalling the extension deletes the row even if it cannot be decrypted, then the company can install or open the extension again and a new session is saved.
+  - Back the key up like any other secret. An instance running with the wrong key is a configuration mistake: fix the key instead of deleting rows.
+- **No going back.** After you enable it, do not run an older library version, because it cannot read encrypted tokens. Back up your session data first.
+- **Other code that reads the sessions directly** (reports, scripts, dashboards) will now see `enc:v1:...` instead of tokens.
+- Sessions are no longer printed with their tokens when the library logs at `DEBUG` level.
+
 #### How to call platform apis?
 
 To call platform api you need to have instance of `PlatformClient`. Instance holds methods for SDK classes.
