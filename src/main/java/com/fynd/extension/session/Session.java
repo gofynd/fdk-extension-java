@@ -47,9 +47,12 @@ public class Session {
     @JsonProperty("access_mode")
     private String accessMode = AccessMode.ONLINE.getName();
 
+    // excluded from toString(): the library logs sessions at DEBUG level, tokens must not end up in the logs
+    @ToString.Exclude
     @JsonProperty("access_token")
     private String accessToken;
 
+    @ToString.Exclude
     @JsonProperty("refresh_token")
     private String refreshToken;
 

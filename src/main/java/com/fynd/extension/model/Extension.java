@@ -10,6 +10,7 @@ import com.fynd.extension.middleware.RetryInterceptor;
 import com.fynd.extension.service.WebhookService;
 import com.fynd.extension.session.Session;
 import com.fynd.extension.session.SessionStorage;
+import com.fynd.extension.session.TokenCrypto;
 import com.fynd.extension.storage.BaseStorage;
 import com.sdk.common.RequestSignerInterceptor;
 import com.sdk.common.RetrofitServiceFactory;
@@ -49,6 +50,9 @@ public class Extension {
 
     BaseStorage storage;
 
+    // null when ext.token_encryption_key is not set: tokens are then stored in plain text
+    TokenCrypto tokenCrypto;
+
     ExtensionCallback callbacks;
 
     WebhookService webhookService;
@@ -65,6 +69,8 @@ public class Extension {
         this.isInitialized = false;
         extension.setStorage(storage);
         extension.setExtensionProperties(extensionProperties);
+        extension.setTokenCrypto(buildTokenCrypto(extensionProperties));
+        this.tokenCrypto = extension.getTokenCrypto();
 
         if (StringUtils.isEmpty(extensionProperties.getApiKey())) {
             throw new FdkInvalidExtensionConfig("Invalid apiKey");
@@ -126,6 +132,25 @@ public class Extension {
         this.isInitialized = true;
         extension.setInitialized(true);
         return extension;
+    }
+
+    /**
+     * Not set (null): tokens stay in plain text and a warning is logged. Set but empty or invalid
+     * (for example an environment variable that is not defined): an error, not an opt-out.
+     */
+    public static TokenCrypto buildTokenCrypto(ExtensionProperties extensionProperties) {
+        String key = extensionProperties.getTokenEncryptionKey();
+        if (key == null) {
+            log.warn("`{}` is not set: session tokens (access_token, refresh_token) are stored in plain text. "
+                             + "See the README section 'How to encrypt stored tokens?'.",
+                     FdkConstants.TOKEN_ENCRYPTION_OPTION);
+            return null;
+        }
+        try {
+            return new TokenCrypto(key);
+        } catch (IllegalArgumentException e) {
+            throw new FdkInvalidExtensionConfig(e.getMessage());
+        }
     }
 
     public static boolean isValid(String url) {

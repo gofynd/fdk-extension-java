@@ -5,6 +5,7 @@ import static com.fynd.extension.controllers.ExtensionController.Fields.DELIMITE
 
 import com.fynd.extension.error.FdkInvalidOAuth;
 import com.fynd.extension.error.FdkSessionNotFound;
+import com.fynd.extension.error.FdkTokenCryptoError;
 import com.fynd.extension.middleware.AccessMode;
 import com.fynd.extension.middleware.FdkConstants;
 import com.fynd.extension.model.Client;
@@ -226,7 +227,7 @@ public class ExtensionController {
             }
             AccessTokenDto offlineTokenRes = platformConfig.getPlatformOauthClient()
                                                            .getOfflineAccessToken(
-                                                                    null,
+                                                                   String.join(",", ext.getExtensionProperties().getScopes()),
                                                                    code);
             session.setCompanyId(companyId);
             session.setState(UUID.randomUUID()
@@ -268,7 +269,15 @@ public class ExtensionController {
                 String sid = Session.generateSessionId(false, new Option(client.getCompanyId(),
                                                                          ext.getExtensionProperties()
                                                                             .getCluster()));
-                Session session = sessionStorage.getSession(sid);
+                Session session = null;
+                try {
+                    session = sessionStorage.getSession(sid);
+                } catch (FdkTokenCryptoError e) {
+                    // The stored tokens cannot be decrypted (wrong or lost token_encryption_key). Uninstalling is the way
+                    // to get rid of such a row, so it must still be deleted: the callback gets no session, as when the row is missing.
+                    log.warn("Stored session of company {} cannot be decrypted, uninstalling without its tokens: {}",
+                             client.getCompanyId(), e.getMessage());
+                }
                 request.setAttribute("session", session);
                 ext.getCallbacks()
                    .getUninstall()
