@@ -36,7 +36,7 @@ public class SessionInterceptor implements HandlerInterceptor {
         String companyId = StringUtils.isNotEmpty(request.getHeader(X_COMPANY_ID)) ?
                 request.getHeader(X_COMPANY_ID) : request.getParameter(Fields.COMPANY_ID);
 
-        if (StringUtils.isNotEmpty(companyId)) {
+        if (StringUtils.isNotEmpty(companyId) && request.getCookies() != null) {
             String companyCookieName = FdkConstants.SESSION_COOKIE_NAME + "_" + companyId;
             Optional<Cookie> sessionCookie = Arrays.stream(request.getCookies())
                     .filter(c -> c.getName().equals(companyCookieName))
@@ -48,7 +48,10 @@ public class SessionInterceptor implements HandlerInterceptor {
             }
         }
 
-        if (ObjectUtils.isNotEmpty(fdkSession)) {
+        // A session created by /fp/install alone (OAuth started, never finished) has no access
+        // token: it exists but was never actually logged in. Accepting it here would let anyone
+        // reach every route behind this gate just by calling /fp/install for any company_id.
+        if (ObjectUtils.isNotEmpty(fdkSession) && StringUtils.isNotBlank(fdkSession.getAccessToken())) {
             request.setAttribute("fdkSession", fdkSession);
             return true;
         } else {

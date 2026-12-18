@@ -28,8 +28,14 @@ import com.sdk.platform.PlatformClient;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.apache.commons.codec.binary.Hex;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -228,6 +234,19 @@ class ExtensionFlowTest {
         return new ObjectMapper().readValue(storage.rows.get(id), Map.class);
     }
 
+    // /fp/uninstall now requires the same x-fp-signature the platform sends in production, computed
+    // over the exact body it posts: {client_id, company_id, cluster}. Both helpers build their
+    // string from the same values, so the body sent and the signature sent always match.
+    private static String uninstallBody(String cluster, String companyId) {
+        return "{\"client_id\":\"API_KEY\",\"company_id\":\"" + companyId + "\",\"cluster\":\"" + cluster + "\"}";
+    }
+
+    private static String signUninstall(String body) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec("API_SECRET".getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return Hex.encodeHexString(mac.doFinal(body.getBytes(StandardCharsets.UTF_8)));
+    }
+
     // ---------------------------------------------------------------- platform extensions
 
     @Test
@@ -352,10 +371,12 @@ class ExtensionFlowTest {
         launchCompany(rig, "1");
         assertThat(rig.storage.rows).containsKey(rig.offlineId("1"));
 
+        String body = uninstallBody(rig.cluster, "1");
         MvcResult res = rig.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
-                                            .content("{\"company_id\":\"1\"}")).andReturn();
+                                            .header("x-fp-signature", signUninstall(body))
+                                            .content(body)).andReturn();
 
-        assertThat(res.getResponse().getStatus()).isEqualTo(200);
+        assertThat(res.getResponse().getStatus()).as(res.getResponse().getContentAsString()).isEqualTo(200);
         assertThat(rig.storage.rows).doesNotContainKey(rig.offlineId("1"));
     }
 
@@ -405,9 +426,11 @@ class ExtensionFlowTest {
         assertThat(rig.storage.rows.get(offlineId)).isEqualTo(stored);
 
         // uninstall removes the unreadable row anyway: the way out
+        String uninstallReqBody = uninstallBody(wrong.cluster, "1");
         MvcResult uninstall = wrong.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
-                                                    .content("{\"company_id\":\"1\"}")).andReturn();
-        assertThat(uninstall.getResponse().getStatus()).isEqualTo(200);
+                                                    .header("x-fp-signature", signUninstall(uninstallReqBody))
+                                                    .content(uninstallReqBody)).andReturn();
+        assertThat(uninstall.getResponse().getStatus()).as(uninstall.getResponse().getContentAsString()).isEqualTo(200);
         assertThat(rig.storage.rows).doesNotContainKey(offlineId);
         MvcResult recovered = wrong.mvc.perform(post("/fp/auto_install").contentType(MediaType.APPLICATION_JSON)
                                                     .content("{\"company_id\":\"1\",\"code\":\"abc\"}")).andReturn();
@@ -488,5 +511,173 @@ class ExtensionFlowTest {
         assertThat(fynd.requestsEndingWith("/oauth/token").get(0).body).contains("refresh_token=" + FakeFyndServer.OFFLINE_REFRESH);
         assertNoPlainTokens(rig.storage.rows.get(offlineId));
         assertThat(rig.sessions.getSession(offlineId).getAccessToken()).isEqualTo(FakeFyndServer.RENEWED_ACCESS);
+    }
+
+    // ---------------------------------------------------------------- session gate (#240)
+    //
+    // A session created by /fp/install or /adm/install alone (OAuth started, never finished) must
+    // not be accepted as a logged-in session. SessionInterceptor/PartnerSessionInterceptor now
+    // require a non-blank access_token, not just that a session record exists.
+
+    private static String maxAgeOf(String setCookieHeader) {
+        Matcher m = Pattern.compile("Max-Age=(\\d+)").matcher(setCookieHeader);
+        assertThat(m.find()).as(setCookieHeader).isTrue();
+        return m.group(1);
+    }
+
+    @Test
+    void sessionGate_companySessionFromInstallAloneIsRejected() throws Exception {
+        Rig rig = new Rig("online", null, null);
+        MvcResult install = rig.mvc.perform(get("/fp/install").param("company_id", "1")).andReturn();
+        assertThat(install.getResponse().getStatus()).isEqualTo(307);
+        String[] cookie = install.getResponse().getHeader("Set-Cookie").split(";")[0].split("=", 2);
+
+        MvcResult res = rig.mvc.perform(get("/api/token").param("company_id", "1")
+                                               .cookie(new Cookie(cookie[0], cookie[1]))).andReturn();
+
+        // the session exists (install saved it) but has no access_token: rejected the same way an
+        // unknown session is in anApiRouteBehindTheSessionCookieGetsTheDecryptedToken above (wrapped
+        // to 500 by ControllerInterceptor; see that test's comment for why it is 500 and not 401).
+        assertThat(res.getResponse().getStatus()).isNotEqualTo(200);
+    }
+
+    @Test
+    void sessionGate_companySessionAfterRealAuthIsAccepted() throws Exception {
+        Rig rig = new Rig("online", null, null);
+
+        Launch launch = launchCompany(rig, "1");
+        MvcResult res = rig.mvc.perform(get("/api/token").param("company_id", "1")
+                                               .cookie(new Cookie(launch.cookieName, launch.cookieValue))).andReturn();
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(200);
+        assertThat(res.getResponse().getContentAsString()).isEqualTo(FakeFyndServer.ONLINE_ACCESS);
+    }
+
+    @Test
+    void sessionGate_partnerSessionFromInstallAloneIsRejected() throws Exception {
+        Rig rig = new Rig("online", null, null);
+        MvcResult install = rig.mvc.perform(get("/adm/install").param("organization_id", "7")).andReturn();
+        assertThat(install.getResponse().getStatus()).isEqualTo(307);
+        String[] cookie = install.getResponse().getHeader("Set-Cookie").split(";")[0].split("=", 2);
+
+        MvcResult res = rig.mvc.perform(get("/papi/token").cookie(new Cookie(cookie[0], cookie[1]))).andReturn();
+
+        assertThat(res.getResponse().getStatus()).isNotEqualTo(200);
+    }
+
+    @Test
+    void sessionGate_partnerSessionAfterRealAuthIsAccepted() throws Exception {
+        Rig rig = new Rig("online", null, null);
+
+        Launch launch = launchPartner(rig, "7");
+        MvcResult res = rig.mvc.perform(get("/papi/token").cookie(new Cookie(launch.cookieName, launch.cookieValue)))
+                               .andReturn();
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(200);
+        assertThat(res.getResponse().getContentAsString()).isEqualTo(FakeFyndServer.ONLINE_ACCESS);
+    }
+
+    @Test
+    void installSessions_nowExpireInFiveMinutesNotFifteen_company() throws Exception {
+        Rig rig = new Rig("online", null, null);
+
+        MvcResult install = rig.mvc.perform(get("/fp/install").param("company_id", "1")).andReturn();
+
+        int maxAge = Integer.parseInt(maxAgeOf(install.getResponse().getHeader("Set-Cookie")));
+        assertThat(maxAge).isLessThanOrEqualTo(300).isGreaterThan(290);
+    }
+
+    @Test
+    void installSessions_nowExpireInFiveMinutesNotFifteen_partner() throws Exception {
+        Rig rig = new Rig("online", null, null);
+
+        MvcResult install = rig.mvc.perform(get("/adm/install").param("organization_id", "7")).andReturn();
+
+        int maxAge = Integer.parseInt(maxAgeOf(install.getResponse().getHeader("Set-Cookie")));
+        assertThat(maxAge).isLessThanOrEqualTo(300).isGreaterThan(290);
+    }
+
+    // ---------------------------------------------------------------- /fp/uninstall must be signed
+    //
+    // /fp/uninstall carries no session/cookie at all, so the x-fp-signature header the platform
+    // already sends is the only thing that can prove a call is really from
+    // the platform. uninstall_deletesTheEncryptedOfflineRow and
+    // wrongKey_installFailsClosedAndDoesNotOverwriteTheRow_untilItIsDeleted above already cover the
+    // regression case (a correctly signed call still works); these cover the rejections.
+
+    @Test
+    void uninstall_rejectsWithNoSignatureHeaderAtAll() throws Exception {
+        Rig rig = new Rig("offline", null, null);
+        launchCompany(rig, "1");
+        String body = uninstallBody(rig.cluster, "1");
+
+        MvcResult res = rig.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
+                                            .content(body)).andReturn();
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    void uninstall_rejectsAWrongSignature() throws Exception {
+        Rig rig = new Rig("offline", null, null);
+        launchCompany(rig, "1");
+        String body = uninstallBody(rig.cluster, "1");
+
+        MvcResult res = rig.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
+                                            .header("x-fp-signature", "not-the-real-signature")
+                                            .content(body)).andReturn();
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    void uninstall_rejectsASignatureComputedForADifferentCompanyId() throws Exception {
+        Rig rig = new Rig("offline", null, null);
+        launchCompany(rig, "1");
+        String signedForCompany1 = signUninstall(uninstallBody(rig.cluster, "1"));
+        String tamperedBody = uninstallBody(rig.cluster, "2");
+
+        MvcResult res = rig.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
+                                            .header("x-fp-signature", signedForCompany1)
+                                            .content(tamperedBody)).andReturn();
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    void uninstall_rejectedCallNeverDeletesOrRunsTheCallback() throws Exception {
+        Rig rig = new Rig("offline", null, null);
+        launchCompany(rig, "1");
+        assertThat(rig.storage.rows).containsKey(rig.offlineId("1"));
+
+        MvcResult res = rig.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
+                                            .content(uninstallBody(rig.cluster, "1"))).andReturn(); // no signature
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(401);
+        // proves the handler body (callback + session delete) never ran: the row is still there
+        assertThat(rig.storage.rows).containsKey(rig.offlineId("1"));
+    }
+
+    @Test
+    void uninstall_doesNotCrashOnABodyMissingClientIdOrCluster() throws Exception {
+        Rig rig = new Rig("offline", null, null);
+        launchCompany(rig, "1");
+
+        MvcResult res = rig.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
+                                            .header("x-fp-signature", "anything")
+                                            .content("{\"company_id\":\"1\"}")).andReturn();
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    void uninstall_doesNotCrashWithACompletelyEmptyBody() throws Exception {
+        Rig rig = new Rig("offline", null, null);
+        launchCompany(rig, "1");
+
+        MvcResult res = rig.mvc.perform(post("/fp/uninstall").contentType(MediaType.APPLICATION_JSON)
+                                            .content("{}")).andReturn();
+
+        assertThat(res.getResponse().getStatus()).isEqualTo(401);
     }
 }
