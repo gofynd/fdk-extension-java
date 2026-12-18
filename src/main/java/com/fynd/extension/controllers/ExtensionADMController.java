@@ -195,7 +195,7 @@ public class ExtensionADMController {
     }
 
         public interface Fields {
-            int MINUTES_LIMIT = 900000;
+            int MINUTES_LIMIT = 300000; // 5 min
             String DELIMITER = "_";
         }
     

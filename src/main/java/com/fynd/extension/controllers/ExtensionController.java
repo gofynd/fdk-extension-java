@@ -3,12 +3,12 @@ package com.fynd.extension.controllers;
 
 import static com.fynd.extension.controllers.ExtensionController.Fields.DELIMITER;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fynd.extension.error.FdkInvalidOAuth;
 import com.fynd.extension.error.FdkSessionNotFound;
 import com.fynd.extension.error.FdkTokenCryptoError;
 import com.fynd.extension.middleware.AccessMode;
 import com.fynd.extension.middleware.FdkConstants;
-import com.fynd.extension.model.Client;
 import com.fynd.extension.model.Extension;
 import com.fynd.extension.model.Option;
 import com.fynd.extension.model.Response;
@@ -17,15 +17,21 @@ import com.fynd.extension.session.SessionStorage;
 import com.sdk.common.model.AccessTokenDto;
 import com.sdk.platform.PlatformClient;
 import com.sdk.platform.PlatformConfig;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.codec.binary.Hex;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
@@ -261,12 +267,49 @@ public class ExtensionController {
         }
     }
 
+    // /fp/uninstall carries no session cookie at all, so this signature is the only thing that can
+    // prove a call really came from the platform: x-fp-signature = HMAC-SHA256 of
+    // JSON.stringify({client_id, company_id, cluster}), keyed with the extension's own api_secret.
+    // The platform already sends it; this only verifies it.
+    // `body` is read as a generic Map, not a typed DTO, so company_id keeps whatever JSON type
+    // the platform sent it as (string or number): re-typing it would change the bytes being signed
+    // and break the signature even when the value itself is correct.
+    private boolean verifyUninstallSignature(Map<String, Object> body, String providedSignature) {
+        if (StringUtils.isBlank(providedSignature)) {
+            return false;
+        }
+        try {
+            Map<String, Object> canonical = new LinkedHashMap<>();
+            canonical.put("client_id", body == null ? null : body.get("client_id"));
+            canonical.put("company_id", body == null ? null : body.get("company_id"));
+            canonical.put("cluster", body == null ? null : body.get("cluster"));
+            String payload = new ObjectMapper().writeValueAsString(canonical);
+
+            Mac sha256Hmac = Mac.getInstance("HmacSHA256");
+            sha256Hmac.init(new SecretKeySpec(
+                    ext.getExtensionProperties().getApiSecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            String expectedSignature = Hex.encodeHexString(sha256Hmac.doFinal(payload.getBytes(StandardCharsets.UTF_8)));
+
+            return MessageDigest.isEqual(
+                    expectedSignature.getBytes(StandardCharsets.UTF_8),
+                    providedSignature.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            log.error("Exception verifying /fp/uninstall signature", e);
+            return false;
+        }
+    }
+
     @PostMapping(path = "/uninstall")
-    public ResponseEntity<?> uninstall(@RequestBody Client client, HttpServletRequest request,
+    public ResponseEntity<?> uninstall(@RequestBody Map<String, Object> body, HttpServletRequest request,
                                        HttpServletResponse response) {
         try {
+            if (!verifyUninstallSignature(body, request.getHeader(Fields.SIGNATURE))) {
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                                     .body(new Response(false, "Invalid signature"));
+            }
+            String companyId = body.get("company_id") == null ? null : String.valueOf(body.get("company_id"));
             if (!ext.isOnlineAccessMode()) {
-                String sid = Session.generateSessionId(false, new Option(client.getCompanyId(),
+                String sid = Session.generateSessionId(false, new Option(companyId,
                                                                          ext.getExtensionProperties()
                                                                             .getCluster()));
                 Session session = null;
@@ -276,7 +319,7 @@ public class ExtensionController {
                     // The stored tokens cannot be decrypted (wrong or lost token_encryption_key). Uninstalling is the way
                     // to get rid of such a row, so it must still be deleted: the callback gets no session, as when the row is missing.
                     log.warn("Stored session of company {} cannot be decrypted, uninstalling without its tokens: {}",
-                             client.getCompanyId(), e.getMessage());
+                             companyId, e.getMessage());
                 }
                 request.setAttribute("session", session);
                 ext.getCallbacks()
@@ -294,8 +337,9 @@ public class ExtensionController {
     }
 
     public interface Fields {
-        int MINUTES_LIMIT = 900000;
+        int MINUTES_LIMIT = 300000; // 5 min
         String X_COMPANY_ID = "x-company-id";
+        String SIGNATURE = "x-fp-signature";
         String DELIMITER = "_";
     }
 }
